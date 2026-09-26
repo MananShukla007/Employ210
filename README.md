@@ -21,7 +21,7 @@ The application currently combines:
 - a remote maintenance flag for temporarily placing the app in maintenance mode.
 
 > [!IMPORTANT]
-> This repository contains the iOS client and Amplify backend definition, but not the deployed Lambda implementation or environment-specific Amplify configuration. Access to the corresponding AWS environment is required for the complete workflow.
+> This repository contains the iOS client and Amplify backend definition, but not the deployed Lambda implementation or environment-specific Amplify configuration. Access to the corresponding AWS environment is required to understand the complete workflow. However they are designed as separate pipelines and thus this side of things is sufficient to understand the frontend components of the apps. 
 
 ## Current capabilities
 
