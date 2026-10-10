@@ -20,8 +20,12 @@ struct RootCoordinator: View {
                 // Show splash while checking session
                 SplashView()
             } else if authManager.isAuthenticated {
-                if authManager.userEmail == "employ210@gmail.com" {
-                    FolderPickerView()
+                if authManager.userRole == .super_admin {
+                    SuperAdminEntryView()
+                        .environmentObject(authManager)
+                        .transition(.opacity)
+                } else if authManager.userRole == .data_collector {
+                    DataCollectorEntryView()
                         .environmentObject(authManager)
                         .transition(.opacity)
                 } else {

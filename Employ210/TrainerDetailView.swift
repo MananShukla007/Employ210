@@ -228,6 +228,12 @@ struct TrainerDetailView: View {
                     Spacer(minLength: 50)
                 }
             }
+            .task {
+                await store.loadTraineesForTrainer(trainerId: trainer.id)
+            }
+            .refreshable {
+                await store.loadTraineesForTrainer(trainerId: trainer.id)
+            }
         }
         .navigationTitle(currentTrainer.fullName)
         .navigationBarTitleDisplayMode(.inline)
@@ -416,11 +422,11 @@ struct AddTraineeToTrainerSheet: View {
                     
                     // Add Button
                     Button {
-                        store.addTrainee(
+                        Task { await store.addTrainee(
                             to: trainerId,
                             firstName: firstName.trimmingCharacters(in: .whitespaces),
                             lastName: lastName.trimmingCharacters(in: .whitespaces)
-                        )
+                        )}
                         dismiss()
                     } label: {
                         Text("Add Trainee")
@@ -474,14 +480,14 @@ struct AddTraineeToTrainerSheet: View {
                     Trainee(id: "t2", firstName: "Bob", lastName: "Williams", createdAt: Date())
                 ]
             ),
-            store: TraineeStore()
+            store: TraineeStore(userId: "preview-user")
         )
         .environmentObject(AuthenticationManager())
     }
 }
 
 #Preview("Add Trainee Sheet") {
-    AddTraineeToTrainerSheet(trainerId: "trainer-1", store: TraineeStore())
+    AddTraineeToTrainerSheet(trainerId: "trainer-1", store: TraineeStore(userId: "preview-user"))
 }
 
 // MARK: - Trainee Navigation Row (Helper to simplify compiler)

@@ -14,14 +14,22 @@ final class AuthenticationManager: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var userEmail: String = ""
     @Published var userRole: UserRole? = nil
+    @Published var isDataCollectionMode: Bool = false
+    @Published var userId: String = ""
 
-    enum UserRole: String, CaseIterable { 
-        case member
-        case trainer
-        case admin
+    enum UserRole: String, CaseIterable {
+        case trainee        = "trainee"
+        case trainer        = "trainer"
+        case data_collector = "data_collector"
+        case super_admin    = "super_admin"
 
         var displayName: String {
-            rawValue.capitalized
+            switch self {
+            case .trainee:        return "Trainee"
+            case .trainer:        return "Trainer"
+            case .data_collector: return "Data Collector"
+            case .super_admin:    return "Super Admin"
+            }
         }
     }
 
@@ -52,7 +60,9 @@ final class AuthenticationManager: ObservableObject {
     private func reset() {
         isAuthenticated = false
         userEmail = ""
+        userId = ""
         userRole = nil
+        isDataCollectionMode = false
     }
 
     // MARK: - EMAIL SIGN IN
@@ -191,6 +201,8 @@ final class AuthenticationManager: ObservableObject {
                 switch attr.key {
                 case .email:
                     userEmail = attr.value
+                case .sub:
+                    userId = attr.value
                 case .custom("role"):
                     userRole = UserRole(rawValue: attr.value)
                 default:
@@ -198,8 +210,24 @@ final class AuthenticationManager: ObservableObject {
                 }
             }
 
+            // Safety: if .sub wasn't in attributes, get from cache
+            if userId.isEmpty {
+                if let user = try? await Amplify.Auth.getCurrentUser() {
+                    userId = user.userId
+                    print("✅ userId from cache fallback: \(userId)")
+                }
+            }
+
         } catch {
-            // silent fail
+            print("⚠️ fetchUserAttributes failed: \(error)")
+            // Fallback: get userId from local Amplify cache
+            do {
+                let user = try await Amplify.Auth.getCurrentUser()
+                userId = user.userId
+                print("✅ userId from getCurrentUser fallback: \(userId)")
+            } catch {
+                print("🔴 getCurrentUser also failed: \(error)")
+            }
         }
     }
 

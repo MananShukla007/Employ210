@@ -219,7 +219,7 @@ struct TrainerHomeView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .sheet(isPresented: $showAddTrainerSheet) {
             AddTrainerSheet { firstName, lastName in
-                store.addTrainer(firstName: firstName, lastName: lastName)
+                Task { await store.addTrainer(firstName: firstName, lastName: lastName) }
             }
         }
         .alert("Sign Out", isPresented: $showSignOutConfirm) {
@@ -229,6 +229,17 @@ struct TrainerHomeView: View {
             }
         } message: {
             Text("Are you sure you want to sign out?")
+        }
+        .task {
+            store.userId = authManager.userId
+            if !store.userId.isEmpty {
+                await store.loadFromServer()
+            }
+        }
+        .onChange(of: authManager.userId) { newId in
+            guard !newId.isEmpty else { return }
+            store.userId = newId
+            Task { await store.loadFromServer() }
         }
         .alert("Delete Trainer", isPresented: $showDeleteConfirm) {
             Button("Cancel", role: .cancel) {

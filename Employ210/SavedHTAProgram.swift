@@ -30,34 +30,20 @@ final class TraineeProgramStore: ObservableObject {
     
     @Published private(set) var programs: [SavedHTAProgram] = []
     
-    private let storageKey = "employ210_saved_programs"
-    
-    init() {
-        loadFromStorage()
-    }
-        
+    private let storageKey = "savedHTAPrograms"
+
+    init() { loadFromStorage() }
+
     private func loadFromStorage() {
-        if let data = UserDefaults.standard.data(forKey: storageKey) {
-            do {
-                let decoder = JSONDecoder()
-                programs = try decoder.decode([SavedHTAProgram].self, from: data)
-                print("✅ Loaded \(programs.count) saved programs from storage")
-            } catch {
-                print("❌ Failed to load programs: \(error)")
-                programs = []
-            }
-        }
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([SavedHTAProgram].self, from: data)
+        else { return }
+        programs = decoded
     }
-        
+
     private func saveToStorage() {
-        do {
-            let encoder = JSONEncoder()
-            let data = try encoder.encode(programs)
-            UserDefaults.standard.set(data, forKey: storageKey)
-            print("✅ Saved \(programs.count) programs to storage")
-        } catch {
-            print("❌ Failed to save programs: \(error)")
-        }
+        guard let data = try? JSONEncoder().encode(programs) else { return }
+        UserDefaults.standard.set(data, forKey: storageKey)
     }
     
     // MARK: - Add Program

@@ -1,12 +1,3 @@
-//
-//  WelcomeView.swift
-//  Employ210
-//
-//  Created by Manan Shukla
-//
-//  Modern Authentication Views with Social Login Support
-//
-
 import SwiftUI
 import AuthenticationServices
 
