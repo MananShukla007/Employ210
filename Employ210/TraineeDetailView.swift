@@ -11,6 +11,21 @@ import Amplify
 import PhotosUI
 import UniformTypeIdentifiers
 
+// MARK: - AdminHTAProgram
+
+struct AdminHTAProgram: Identifiable {
+    let id: String
+    let traineeId: String
+    let taskDescription: String
+    let highLevelSteps: [String]
+    let lowLevelSteps: [String]
+    let observations: [String]
+    let durationSec: Double?
+    let performedBy: String
+    let performedByName: String
+    let createdAt: Double
+}
+
 struct TraineeDetailView: View {
     
     let trainee: Trainee
@@ -18,16 +33,17 @@ struct TraineeDetailView: View {
     
     @EnvironmentObject var authManager: AuthenticationManager
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var programStore = TraineeProgramStore()
-    
+
     @State private var navigateToHTA = false
     @State private var showRecordView = false
+    @State private var showProgress = false
     @State private var showSignOutConfirm = false
     @State private var selectedProgram: SavedHTAProgram?
-    
-    var traineePrograms: [SavedHTAProgram] {
-        programStore.programs.filter { $0.traineeId == trainee.id }
-    }
+    @State private var publishedProgramIDs: Set<String> = []
+    @State private var showSharedHTAs = false
+    @State private var traineePrograms: [AdminHTAProgram] = []
+    @State private var isLoadingPrograms = true
+    @State private var programsLoadFailed = false
     
     var body: some View {
         ZStack {
@@ -88,7 +104,7 @@ struct TraineeDetailView: View {
                     // Action Buttons
                     VStack(spacing: 12) {
                         // New Program Button - Main CTA
-                        NavigationLink(destination: HTAGeneratorView(trainerId: trainerId, traineeId: trainee.id, programStore: programStore), isActive: $navigateToHTA) {
+                        NavigationLink(destination: HTAGeneratorView(trainerId: trainerId, traineeId: trainee.id, programStore: TraineeProgramStore(), traineeName: trainee.fullName), isActive: $navigateToHTA) {
                             EmptyView()
                         }
                         
@@ -176,9 +192,49 @@ struct TraineeDetailView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 16))
                             .shadow(color: Color.purple.opacity(0.4), radius: 10, x: 0, y: 5)
                         }
+
+                        // Shared HTAs Button — only in Data Collection Mode
+                        if authManager.isDataCollectionMode {
+                        Button {
+                            showSharedHTAs = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.2))
+                                        .frame(width: 50, height: 50)
+                                    Image(systemName: "person.2.wave.2.fill")
+                                        .font(.system(size: 20))
+                                        .foregroundColor(.white)
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Shared HTAs")
+                                        .font(.title3.bold())
+                                        .foregroundColor(.white)
+                                    Text("Browse published HTAs from the team")
+                                        .font(.subheadline)
+                                        .foregroundColor(.white.opacity(0.7))
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.6))
+                            }
+                            .padding(20)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color(red: 0.1, green: 0.55, blue: 0.5), Color(red: 0.05, green: 0.38, blue: 0.38)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .shadow(color: Color.teal.opacity(0.35), radius: 10, x: 0, y: 5)
+                        }
+                        } // end if authManager.isDataCollectionMode
                     }
                     .padding(.horizontal, 24)
-                    
+
                     // Programs Section
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
@@ -199,7 +255,17 @@ struct TraineeDetailView: View {
                             }
                         }
                         
-                        if traineePrograms.isEmpty {
+                        LoadStateView(
+                            state: .resolve(isLoading: isLoadingPrograms, hasContent: !traineePrograms.isEmpty,
+                                            error: programsLoadFailed ? "Could not load programs. Check your connection and try again." : nil),
+                            resultAnnouncement: { $0 == .content ? "\(traineePrograms.count) programs loaded" : SkeletonAnnouncer.defaultResult($0) },
+                            retry: { Task { await loadPrograms() } },
+                            skeleton: {
+                                VStack(spacing: 16) {
+                                    ForEach(0..<3, id: \.self) { _ in ProgramCardSkeleton() }
+                                }
+                            },
+                            empty: {
                             // Empty State
                             VStack(spacing: 16) {
                                 ZStack {
@@ -224,18 +290,36 @@ struct TraineeDetailView: View {
                             .padding(.vertical, 40)
                             .background(Color.white.opacity(0.04))
                             .clipShape(RoundedRectangle(cornerRadius: 16))
-                        } else {
-                            ForEach(traineePrograms) { program in
-                                SavedProgramCard(program: program) {
-                                    selectedProgram = program
+                            }
+                        ) {
+                            VStack(spacing: 16) {
+                            ForEach(traineePrograms) { p in
+                                let mapped = SavedHTAProgram(
+                                    id: p.id,
+                                    traineeId: p.traineeId,
+                                    taskDescription: p.taskDescription,
+                                    highLevelSteps: p.highLevelSteps,
+                                    lowLevelSteps: p.lowLevelSteps,
+                                    observations: p.observations,
+                                    durationSec: p.durationSec,
+                                    createdAt: Date(timeIntervalSince1970: p.createdAt),
+                                    s3Key: nil
+                                )
+                                SavedProgramCard(
+                                    program: mapped,
+                                    subtitle: p.performedByName,
+                                    isPublished: publishedProgramIDs.contains(p.id),
+                                    onTogglePublish: authManager.isDataCollectionMode ? {
+                                        if publishedProgramIDs.contains(p.id) {
+                                            publishedProgramIDs.remove(p.id)
+                                        } else {
+                                            publishedProgramIDs.insert(p.id)
+                                        }
+                                    } : nil
+                                ) {
+                                    selectedProgram = mapped
                                 }
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        programStore.deleteProgram(id: program.id)
-                                    } label: {
-                                        Label("Delete Program", systemImage: "trash")
-                                    }
-                                }
+                            }
                             }
                         }
                     }
@@ -244,6 +328,7 @@ struct TraineeDetailView: View {
                     Spacer(minLength: 50)
                 }
             }
+            .refreshable { await loadPrograms() }
         }
         .navigationTitle(trainee.fullName)
         .navigationBarTitleDisplayMode(.inline)
@@ -261,7 +346,11 @@ struct TraineeDetailView: View {
                     } label: {
                         Label("Record & Analyze", systemImage: "video.fill")
                     }
-                    
+
+                    Button { showProgress = true } label: {
+                        Label("Progress", systemImage: "chart.bar.xaxis")
+                    }
+
                     Divider()
                     
                     Button(role: .destructive) {
@@ -283,8 +372,15 @@ struct TraineeDetailView: View {
         .fullScreenCover(isPresented: $showRecordView) {
             RecordAndAnalyzeView(trainee: trainee, trainerId: trainerId)
         }
+        .fullScreenCover(isPresented: $showProgress) {
+            TraineeProgressScreen(traineeId: trainee.id, traineeName: trainee.fullName)
+        }
         .sheet(item: $selectedProgram) { program in
             ProgramDetailSheet(program: program)
+        }
+        .sheet(isPresented: $showSharedHTAs) {
+            DataCollectorHomeView()
+                .environmentObject(authManager)
         }
         .alert("Sign Out", isPresented: $showSignOutConfirm) {
             Button("Cancel", role: .cancel) {}
@@ -294,6 +390,45 @@ struct TraineeDetailView: View {
         } message: {
             Text("Are you sure you want to sign out?")
         }
+        .task { await loadPrograms() }
+    }
+
+    private func loadPrograms() async {
+        isLoadingPrograms = true
+        programsLoadFailed = false
+        guard let url = URL(string: AWSConfig.lambdaURL) else { isLoadingPrograms = false; return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 15
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "phase": "get_programs",
+            "trainee_id": trainee.id
+        ])
+        if let (data, _) = try? await URLSession.shared.data(for: req),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let items = json["programs"] as? [[String: Any]] {
+            traineePrograms = items.compactMap { item in
+                guard let pid  = item["program_id"] as? String,
+                      let desc = item["taskDescription"] as? String else { return nil }
+                return AdminHTAProgram(
+                    id: pid,
+                    traineeId: item["trainee_id"] as? String ?? trainee.id,
+                    taskDescription: desc,
+                    highLevelSteps: item["highLevelSteps"] as? [String] ?? [],
+                    lowLevelSteps: item["lowLevelSteps"] as? [String] ?? [],
+                    observations: item["observations"] as? [String] ?? [],
+                    durationSec: item["durationSec"] as? Double,
+                    performedBy: item["performed_by"] as? String ?? "",
+                    performedByName: item["performed_by_name"] as? String ?? "",
+                    createdAt: item["createdAt"] as? Double ?? 0
+                )
+            }
+            SessionEvalBackfill.run(programs: traineePrograms)
+        } else {
+            programsLoadFailed = true
+        }
+        isLoadingPrograms = false
     }
 }
 
@@ -301,8 +436,11 @@ struct TraineeDetailView: View {
 
 struct SavedProgramCard: View {
     let program: SavedHTAProgram
+    var subtitle: String? = nil
+    var isPublished: Bool = false
+    var onTogglePublish: (() -> Void)? = nil
     let onTap: () -> Void
-    
+
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 14) {
@@ -316,45 +454,64 @@ struct SavedProgramCard: View {
                             )
                         )
                         .frame(width: 50, height: 50)
-                    
+
                     Image(systemName: "checkmark.seal.fill")
                         .font(.system(size: 22))
                         .foregroundColor(.green)
                 }
-                
+
                 VStack(alignment: .leading, spacing: 4) {
                     Text(program.taskDescription.prefix(40) + (program.taskDescription.count > 40 ? "..." : ""))
                         .font(.headline)
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    
+
                     HStack(spacing: 8) {
                         Text(program.createdAt.formatted(date: .abbreviated, time: .shortened))
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.5))
-                        
+
                         Text("•")
                             .foregroundStyle(.white.opacity(0.3))
-                        
+
                         Text("\(program.highLevelSteps.count) steps")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.5))
                     }
+                    if let sub = subtitle {
+                        Text("by \(sub)")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.35))
+                    }
                 }
-                
+
                 Spacer()
-                
-                Text("Saved")
-                    .font(.caption.bold())
-                    .foregroundColor(.green)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.green.opacity(0.15))
-                    .clipShape(Capsule())
-                
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.4))
+
+                VStack(alignment: .trailing, spacing: 6) {
+                    // Publish toggle — only shown when a toggle handler is provided
+                    if let toggle = onTogglePublish {
+                        Button(action: toggle) {
+                            Text(isPublished ? "Published" : "Publish")
+                                .font(.caption.bold())
+                                .foregroundColor(isPublished ? .green : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(isPublished ? Color.green.opacity(0.18) : Color.white.opacity(0.12))
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule().stroke(
+                                        isPublished ? Color.green.opacity(0.4) : Color.white.opacity(0.25),
+                                        lineWidth: 1
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.4))
+                }
             }
             .padding(16)
             .background(Color.white.opacity(0.06))
@@ -1344,6 +1501,7 @@ struct TaskEvaluationView: View {
         
         // Save to UserDefaults
         EvaluationStore.shared.saveEvaluation(evaluation)
+        SessionEvalQueue.shared.enqueueLive(evaluation, program: program)
         print("✅ Evaluation saved: Pass=\(passCount), Prompt=\(needsPromptingCount), Incomplete=\(notCompletedCount), Time=\(elapsedTime)s")
     }
 }

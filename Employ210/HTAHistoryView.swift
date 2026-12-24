@@ -1,4 +1,4 @@
-//
+ //
 //  HTAHistoryView.swift
 //  Employ210
 //
@@ -14,6 +14,7 @@ private struct HTAListItem: Decodable, Identifiable {
     let job_title: String?
     let folder: String?
     let generated_date: String?
+    let author_email: String?
     var id: String { session_id ?? "\(job_title ?? "")-\(generated_date ?? "")" }
 }
 
@@ -27,8 +28,10 @@ struct HTAHistoryView: View {
 
     @State private var scope = 0
     @State private var items: [HTAListItem] = []
-    @State private var isLoading = false
+    @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var publishedIDs: Set<String> = []
+    @State private var publishingID: String? = nil
 
     private let autoRefresh = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
 
@@ -41,46 +44,67 @@ struct HTAHistoryView: View {
                 VStack(spacing: 0) {
                     Picker("Scope", selection: $scope) {
                         Text("My HTAs").tag(0)
-                        Text("All HTAs").tag(1)
+                        Text("Data Collection").tag(1)
                     }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 14)
 
-                    if isLoading && items.isEmpty {
-                        Spacer()
-                        ProgressView().tint(.white).scaleEffect(1.2)
-                        Spacer()
-                    } else if let err = errorMessage, items.isEmpty {
-                        Spacer()
-                        VStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 40))
-                                .foregroundStyle(.orange.opacity(0.7))
-                            Text(err)
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.6))
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 40)
+                    LoadStateView(
+                        state: .resolve(isLoading: isLoading, hasContent: !items.isEmpty,
+                                        error: errorMessage == nil ? nil : "Could not load your HTAs. Check your connection and try again."),
+                        resultAnnouncement: { $0 == .content ? "\(items.count) HTAs loaded" : SkeletonAnnouncer.defaultResult($0) },
+                        retry: { Task { await fetch() } },
+                        skeleton: { RowListSkeleton(count: 7) { HTARowSkeleton(trailingButton: scope == 0) } },
+                        empty: {
+                            VStack(spacing: 12) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.system(size: 44))
+                                    .foregroundStyle(.white.opacity(0.25))
+                                Text("No HTAs found")
+                                    .foregroundStyle(.white.opacity(0.5))
+                            }
                         }
-                        Spacer()
-                    } else if items.isEmpty {
-                        Spacer()
-                        VStack(spacing: 12) {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.system(size: 44))
-                                .foregroundStyle(.white.opacity(0.25))
-                            Text("No HTAs found")
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                        Spacer()
-                    } else {
+                    ) {
                         List {
                             ForEach(items) { item in
-                                HTAHistoryRow(item: item)
-                                    .listRowBackground(Color.white.opacity(0.05))
-                                    .listRowSeparatorTint(Color.white.opacity(0.1))
-                                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                HStack(spacing: 12) {
+                                    HTAHistoryRow(item: item, showAuthor: scope == 1)
+
+                                    if scope == 0 {
+                                        let isPublished = publishedIDs.contains(item.id)
+                                        let isBusy = publishingID == item.id
+                                        Button {
+                                            guard !isBusy, let sid = item.session_id else { return }
+                                            publishingID = item.id
+                                            Task {
+                                                await togglePublish(sessionId: sid, currentlyPublished: isPublished, itemID: item.id)
+                                                publishingID = nil
+                                            }
+                                        } label: {
+                                            if isBusy {
+                                                ProgressView()
+                                                    .scaleEffect(0.7)
+                                                    .frame(width: 70, height: 26)
+                                            } else {
+                                                Text(isPublished ? "Unpublish" : "Publish")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(isPublished ? .white : .black)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .background(isPublished ? Color.clear : Color.white)
+                                                    .clipShape(Capsule())
+                                                    .overlay(
+                                                        Capsule().stroke(Color.white, lineWidth: isPublished ? 1 : 0)
+                                                    )
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .listRowBackground(Color.white.opacity(0.05))
+                                .listRowSeparatorTint(Color.white.opacity(0.1))
+                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             }
                         }
                         .listStyle(.plain)
@@ -103,16 +127,41 @@ struct HTAHistoryView: View {
         }
         .task { await fetch() }
         .onChange(of: scope) { _ in Task { await fetch() } }
-        .onReceive(autoRefresh) { _ in Task { await fetch() } }
+        .onReceive(autoRefresh) { _ in Task { await fetch(background: true) } }
     }
 
-    private func fetch() async {
-        isLoading = true
-        errorMessage = nil
-        let folder = scope == 0 ? (selectedFolder.isEmpty ? "all" : selectedFolder) : "all"
-        do { items = try await fetchHTAs(folder: folder) }
-        catch { errorMessage = error.localizedDescription }
-        isLoading = false
+    /// `background`: the 30 s auto refresh. It must not bring the skeleton or an
+    /// empty flash back, so it leaves the loading and error state alone until it has an answer.
+    private func fetch(background: Bool = false) async {
+        if !background {
+            isLoading = true
+            errorMessage = nil
+        }
+        let folder = scope == 0 ? (selectedFolder.isEmpty ? "all" : selectedFolder) : "published"
+        do {
+            items = try await fetchHTAs(folder: folder)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        if !background { isLoading = false }
+    }
+
+    private func togglePublish(sessionId: String, currentlyPublished: Bool, itemID: String) async {
+        guard let url = URL(string: AWSConfig.lambdaURL) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 15
+        let phase = currentlyPublished ? "unpublish_hta" : "publish_hta"
+        req.httpBody = try? JSONEncoder().encode(["phase": phase, "session_id": sessionId])
+        guard let (_, response) = try? await URLSession.shared.data(for: req),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        if currentlyPublished {
+            publishedIDs.remove(itemID)
+        } else {
+            publishedIDs.insert(itemID)
+        }
     }
 
     private func fetchHTAs(folder: String) async throws -> [HTAListItem] {
@@ -129,6 +178,7 @@ struct HTAHistoryView: View {
 
 private struct HTAHistoryRow: View {
     let item: HTAListItem
+    var showAuthor: Bool = false
 
     var formattedDate: String {
         guard let raw = item.generated_date else { return "Unknown date" }
@@ -165,6 +215,12 @@ private struct HTAHistoryRow: View {
                     Text(formattedDate)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.45))
+                }
+                if showAuthor, let email = item.author_email, !email.isEmpty {
+                    Text(email)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.35))
+                        .lineLimit(1)
                 }
             }
             Spacer()

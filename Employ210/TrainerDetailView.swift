@@ -20,6 +20,8 @@ struct TrainerDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var traineeToDelete: Trainee?
     @State private var searchText = ""
+    @State private var traineesLoading = true
+    @State private var traineesError: String? = nil
     
     // Get the latest trainer data from store
     var currentTrainer: Trainer {
@@ -33,6 +35,16 @@ struct TrainerDetailView: View {
         return currentTrainer.trainees.filter { $0.fullName.localizedCaseInsensitiveContains(searchText) }
     }
     
+    private func reloadTrainees(showSkeleton: Bool = true) async {
+        if showSkeleton { traineesLoading = true }
+        traineesError = nil
+        // false means the call failed; a failed load must never look like an empty list.
+        if await !store.loadTraineesForTrainer(trainerId: trainer.id) {
+            traineesError = "Could not load trainees. Check your connection and try again."
+        }
+        traineesLoading = false
+    }
+
     var body: some View {
         ZStack {
             // Background gradient
@@ -182,7 +194,17 @@ struct TrainerDetailView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                         
-                        if currentTrainer.trainees.isEmpty {
+                        LoadStateView(
+                            state: .resolve(isLoading: traineesLoading, hasContent: !currentTrainer.trainees.isEmpty,
+                                            error: traineesError),
+                            resultAnnouncement: { $0 == .content ? "\(currentTrainer.trainees.count) trainees loaded" : SkeletonAnnouncer.defaultResult($0) },
+                            retry: { Task { await reloadTrainees() } },
+                            skeleton: {
+                                VStack(spacing: 12) {
+                                    ForEach(0..<3, id: \.self) { _ in PersonCardSkeleton(avatar: 50) }
+                                }
+                            },
+                            empty: {
                             // Empty State
                             VStack(spacing: 16) {
                                 ZStack {
@@ -207,7 +229,8 @@ struct TrainerDetailView: View {
                             .padding(.vertical, 40)
                             .background(Color.white.opacity(0.04))
                             .clipShape(RoundedRectangle(cornerRadius: 16))
-                        } else {
+                            }
+                        ) {
                             // Trainee List
                             LazyVStack(spacing: 12) {
                                 ForEach(filteredTrainees) { trainee in
@@ -227,6 +250,12 @@ struct TrainerDetailView: View {
                     
                     Spacer(minLength: 50)
                 }
+            }
+            .task {
+                await reloadTrainees()
+            }
+            .refreshable {
+                await reloadTrainees(showSkeleton: false)
             }
         }
         .navigationTitle(currentTrainer.fullName)
@@ -416,11 +445,11 @@ struct AddTraineeToTrainerSheet: View {
                     
                     // Add Button
                     Button {
-                        store.addTrainee(
+                        Task { await store.addTrainee(
                             to: trainerId,
                             firstName: firstName.trimmingCharacters(in: .whitespaces),
                             lastName: lastName.trimmingCharacters(in: .whitespaces)
-                        )
+                        )}
                         dismiss()
                     } label: {
                         Text("Add Trainee")
@@ -474,14 +503,14 @@ struct AddTraineeToTrainerSheet: View {
                     Trainee(id: "t2", firstName: "Bob", lastName: "Williams", createdAt: Date())
                 ]
             ),
-            store: TraineeStore()
+            store: TraineeStore(userId: "preview-user")
         )
         .environmentObject(AuthenticationManager())
     }
 }
 
 #Preview("Add Trainee Sheet") {
-    AddTraineeToTrainerSheet(trainerId: "trainer-1", store: TraineeStore())
+    AddTraineeToTrainerSheet(trainerId: "trainer-1", store: TraineeStore(userId: "preview-user"))
 }
 
 // MARK: - Trainee Navigation Row (Helper to simplify compiler)

@@ -14,14 +14,28 @@ final class AuthenticationManager: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var userEmail: String = ""
     @Published var userRole: UserRole? = nil
+    @Published var isDataCollectionMode: Bool = false
+    @Published var userId: String = ""
+    /// True when the last attribute fetch threw (so empty values mean "unknown").
+    /// False when it succeeded, even if email or role came back absent.
+    @Published private(set) var attributesFetchFailed: Bool = false
 
-    enum UserRole: String, CaseIterable { 
-        case member
-        case trainer
-        case admin
+    /// Test seam: the call that reads the user's attributes.
+    var fetchAttributes: () async throws -> [AuthUserAttribute] = { try await Amplify.Auth.fetchUserAttributes() }
+
+    enum UserRole: String, CaseIterable {
+        case trainee        = "trainee"
+        case trainer        = "trainer"
+        case data_collector = "data_collector"
+        case super_admin    = "super_admin"
 
         var displayName: String {
-            rawValue.capitalized
+            switch self {
+            case .trainee:        return "Trainee"
+            case .trainer:        return "Trainer"
+            case .data_collector: return "Data Collector"
+            case .super_admin:    return "Super Admin"
+            }
         }
     }
 
@@ -52,7 +66,9 @@ final class AuthenticationManager: ObservableObject {
     private func reset() {
         isAuthenticated = false
         userEmail = ""
+        userId = ""
         userRole = nil
+        isDataCollectionMode = false
     }
 
     // MARK: - EMAIL SIGN IN
@@ -183,14 +199,21 @@ final class AuthenticationManager: ObservableObject {
 
     // MARK: - Load Attributes
 
+    /// Re-reads user id, email and role. Used by the save flow to recover when
+    /// the first read left them empty.
+    func refreshUserAttributes() async { await loadUserAttributes() }
+
     private func loadUserAttributes() async {
         do {
-            let attributes = try await Amplify.Auth.fetchUserAttributes()
+            let attributes = try await fetchAttributes()
+            attributesFetchFailed = false
 
             for attr in attributes {
                 switch attr.key {
                 case .email:
                     userEmail = attr.value
+                case .sub:
+                    userId = attr.value
                 case .custom("role"):
                     userRole = UserRole(rawValue: attr.value)
                 default:
@@ -198,8 +221,27 @@ final class AuthenticationManager: ObservableObject {
                 }
             }
 
+            if userEmail.isEmpty { print("ℹ️ attributes fetched OK, but email is empty") }
+
+            // Safety: if .sub wasn't in attributes, get from cache
+            if userId.isEmpty {
+                if let user = try? await Amplify.Auth.getCurrentUser() {
+                    userId = user.userId
+                    print("✅ userId from cache fallback: \(userId)")
+                }
+            }
+
         } catch {
-            // silent fail
+            attributesFetchFailed = true
+            print("⚠️ fetchUserAttributes threw (values unknown, not empty)")
+            // Fallback: get userId from local Amplify cache
+            do {
+                let user = try await Amplify.Auth.getCurrentUser()
+                userId = user.userId
+                print("✅ userId from getCurrentUser fallback: \(userId)")
+            } catch {
+                print("🔴 getCurrentUser also failed: \(error)")
+            }
         }
     }
 

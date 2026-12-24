@@ -21,6 +21,7 @@ struct Employ210App: App {
 
     init() {
         Self.configureAmplify()
+        SessionEvalQueue.shared.start()
     }
 
     private static func configureAmplify() {

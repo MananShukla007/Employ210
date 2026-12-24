@@ -10,7 +10,6 @@ import SwiftUI
 import Foundation
 import OSLog
 import Amplify
-import Lottie
 
 
 // =====================================================================
@@ -22,19 +21,6 @@ enum HTALog {
 }
 
 // =====================================================================
-// MARK: - Config
-// =====================================================================
-
-struct AWSConfig {
-    static let lambdaURL = "https://5ppdt2w3u74jpvv3v4mlcjanom0lwfxn.lambda-url.us-east-2.on.aws/"
-    static let requestTimeout: TimeInterval = 300  // 5 minutes for complex HTA generation
-    static let statusURL = "https://raw.githubusercontent.com/MananShukla007/Employ210/main/status.json"
-
-    // S3 Configuration
-    static let s3BucketName = "employ210-hta-storage5ca8e-dev"  // Your S3 bucket name
-    static let s3Region = "us-east-1"                           // Your S3 region
-}
-
 // =====================================================================
 // MARK: - Models
 // =====================================================================
@@ -117,7 +103,7 @@ struct RunResponse: Codable {
     let error: String?
 }
 
-struct HTAResult: Codable {
+struct HTAResult: Codable, Equatable {
     var duration_sec: Double?
     var high_level_steps: [String]?
     var low_level_steps: [String]?
@@ -125,7 +111,7 @@ struct HTAResult: Codable {
     var compliance_checklist: [ComplianceCheckItem]?
 }
 
-struct ComplianceCheckItem: Codable, Identifiable {
+struct ComplianceCheckItem: Codable, Identifiable, Equatable {
     var id: String { rule }
     let rule: String
     let satisfied: Bool
@@ -215,6 +201,7 @@ struct HTAGeneratorView: View {
     // Optional IDs for saving programs to specific trainee with organized S3 structure
     var trainerId: String?
     var traineeId: String?
+    var traineeName: String? = nil
     var programStore: TraineeProgramStore?
     
     @EnvironmentObject var authManager: AuthenticationManager
@@ -227,10 +214,14 @@ struct HTAGeneratorView: View {
     @State private var showInstructionsSheet = false
     @State private var showSignOutConfirm = false
     @State private var showEditView = false
-    @State private var showSaveSuccess = false
+    @State private var saveAlert: SaveAlert? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var retrySession: ProgramSaveSession? = nil
     @State private var showSaveError = false
     @State private var saveErrorMessage = ""
     @State private var exportedFileURL: URL?
+    @State private var currentProgramId: String? = nil
+    @State private var programSaveFailed = false
     
     // Default initializer for standalone use
     init() {
@@ -240,16 +231,18 @@ struct HTAGeneratorView: View {
     }
     
     // Initializer with trainee context
-    init(trainerId: String, traineeId: String, programStore: TraineeProgramStore) {
+    init(trainerId: String, traineeId: String, programStore: TraineeProgramStore, traineeName: String? = nil) {
         self.trainerId = trainerId
         self.traineeId = traineeId
+        self.traineeName = traineeName
         self.programStore = programStore
     }
     
     // Legacy initializer (will look up trainerId)
-    init(traineeId: String, programStore: TraineeProgramStore) {
+    init(traineeId: String, programStore: TraineeProgramStore, traineeName: String? = nil) {
         self.trainerId = nil  // Will be looked up
         self.traineeId = traineeId
+        self.traineeName = traineeName
         self.programStore = programStore
     }
     
@@ -297,6 +290,7 @@ struct HTAGeneratorView: View {
             }
             
             ScrollView {
+                ScrollViewReader { proxy in
                 VStack(spacing: 24) {
                     
                     // Header with hamburger menu
@@ -309,8 +303,10 @@ struct HTAGeneratorView: View {
                                 Button {
                                     showEditView = true
                                 } label: {
-                                    Label("Edit & Save", systemImage: "pencil.and.outline")
+                                    Label(isPreparingProgram ? "Preparing..." : "Edit & Save",
+                                          systemImage: "pencil.and.outline")
                                 }
+                                .disabled(isPreparingProgram)
                                 
                                 Button {
                                     shareHTA()
@@ -481,6 +477,12 @@ struct HTAGeneratorView: View {
                         .padding(.horizontal, 24)
                     }
                     
+                    // Waiting for the server: skeleton instead of a full-screen overlay
+                    if vm.isRunning && vm.phase != .idle {
+                        GenerationWaitView(phase: vm.phase)
+                            .id("generation-wait")
+                    }
+                    
                     // Results
                     if let result = vm.htaResult {
                         HTAResultCard(result: result)
@@ -492,8 +494,13 @@ struct HTAGeneratorView: View {
                                 showEditView = true
                             } label: {
                                 HStack(spacing: 8) {
-                                    Image(systemName: "pencil.and.outline")
-                                    Text("Edit & Save")
+                                    if isPreparingProgram {
+                                        ProgressView().tint(.white)
+                                        Text("Preparing...")
+                                    } else {
+                                        Image(systemName: "pencil.and.outline")
+                                        Text("Edit & Save")
+                                    }
                                 }
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
@@ -508,6 +515,7 @@ struct HTAGeneratorView: View {
                                 .foregroundColor(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                             }
+                            .disabled(isPreparingProgram)
                             
                             Button {
                                 shareHTA()
@@ -533,7 +541,7 @@ struct HTAGeneratorView: View {
                     
                     // Error Message
                     if let err = vm.errorMessage {
-                        HTAErrorBanner(message: err)
+                        HTAErrorBanner(message: err, onRetry: canRetryGeneration ? { retryGeneration() } : nil)
                             .padding(.horizontal, 24)
                     }
                     
@@ -543,11 +551,14 @@ struct HTAGeneratorView: View {
                     
                     Spacer(minLength: 40)
                 }
-            }
-            
-            // Lottie Loading Overlay
-            if vm.isRunning {
-                HTALoadingOverlay()
+                .onChange(of: vm.phase) { _, phase in
+                    // Bring the inline wait into view (it can sit below the fold on small phones).
+                    guard phase != .idle else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                        proxy.scrollTo("generation-wait", anchor: .center)
+                    }
+                }
+                }
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -563,39 +574,30 @@ struct HTAGeneratorView: View {
         }
         .fullScreenCover(isPresented: $showEditView) {
             if let result = vm.htaResult {
+                let _ = print("🟡 Opening editor with programId: \(currentProgramId ?? "NIL")")
                 HTAEditorView(
                     htaResult: result,
                     taskDescription: vm.descriptionText,
+                    traineeId: traineeId,
+                    programId: currentProgramId,
                     onSave: { editedHTA in
-                        // Save to local program store first
-                        if let traineeId = traineeId, let store = programStore {
-                            Task { @MainActor in
-                                store.addProgram(
-                                    traineeId: traineeId,
-                                    taskDescription: editedHTA.taskDescription,
-                                    highLevelSteps: editedHTA.highLevelSteps.filter { !$0.isDeleted }.map { $0.text },
-                                    lowLevelSteps: editedHTA.lowLevelSteps.filter { !$0.isDeleted }.map { $0.text },
-                                    observations: editedHTA.observations.filter { !$0.isDeleted }.map { $0.text },
-                                    durationSec: editedHTA.durationSec
-                                )
-                            }
-                        }
-                        
-                        // Also save to S3
-                        Task {
-                            await saveToS3(editedHTA: editedHTA)
-                        }
-                    }
+                        Task { await saveToS3(editedHTA: editedHTA) }
+                    },
+                    preflight: { await identityIsComplete() }
                 )
             }
         }
-        .alert("Saved!", isPresented: $showSaveSuccess) {
-            Button("OK", role: .cancel) {
-                // Navigate back after successful save
-                dismiss()
+        .alert(saveAlert?.title ?? "", isPresented: Binding(get: { saveAlert != nil },
+                                                             set: { if !$0 { saveAlert = nil } }),
+               presenting: saveAlert) { alert in
+            if alert.hasRetry {
+                Button("Retry") { Task { await retryProgramSave() } }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) { if alert.dismissesScreen { dismiss() } }
             }
-        } message: {
-            Text("Your HTA program has been saved successfully.")
+        } message: { alert in
+            Text(alert.message(trainee: traineeName))
         }
         .alert("Save Failed", isPresented: $showSaveError) {
             Button("OK", role: .cancel) {}
@@ -610,20 +612,90 @@ struct HTAGeneratorView: View {
         } message: {
             Text("Are you sure you want to sign out?")
         }
+        .onChange(of: vm.htaResult) { hta in
+            guard let hta else { return }
+            AccessibilityNotification.Announcement("Task analysis ready").post()
+            currentProgramId = nil
+            programSaveFailed = false
+            retrySession = nil
+            Task { await saveToLambda(hta: hta) }
+        }
     }
-    
+
+    /// Retry for a failed generation. Uses the existing entry points: answers go to
+    /// run again when a session exists, otherwise the request starts over.
+    private var canRetryGeneration: Bool {
+        !vm.isRunning && !vm.descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func retryGeneration() {
+        if vm.sessionId != nil && !vm.questions.isEmpty { vm.submitAnswers() } else { vm.startClarify() }
+    }
+
     private var canGenerate: Bool {
         !vm.isRunning && !vm.descriptionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    // Editing is gated until the server has assigned a program_id (trainee flows only).
+    private var isPreparingProgram: Bool {
+        traineeId != nil && currentProgramId == nil && !programSaveFailed
+    }
     
+    // MARK: - Save helpers
+
+    private func currentIdentity() -> (id: String, email: String) { (authManager.userId, authManager.userEmail) }
+
+    /// User id and email must both be non-empty before any save. One refresh, then block.
+    private func identityIsComplete() async -> Bool {
+        let ok = await IdentityGate.ensure(read: { currentIdentity() },
+                                           refresh: { await authManager.refreshUserAttributes() })
+        if !ok { saveAlert = .identity }
+        return ok
+    }
+
+    private func makeProgramSession(content: ProgramContent) -> ProgramSaveSession? {
+        guard let tid = traineeId else { return nil }
+        return ProgramSaveSession(traineeId: tid, content: content, client: LambdaProgramSaver(),
+                                  identity: { currentIdentity() },
+                                  refresh: { await authManager.refreshUserAttributes() })
+    }
+
+    /// Runs save_program (one refresh, one retry, duplicate check). On success
+    /// stores the program id. Returns whether the program is saved.
+    private func runProgramSave(_ session: ProgramSaveSession) async -> Bool {
+        switch await session.run() {
+        case .saved(let pid):
+            currentProgramId = pid
+            retrySession = nil
+            return true
+        case .failed:
+            retrySession = session
+            return false
+        }
+    }
+
+    /// The Retry button: repeats only the program save (never writes a second file).
+    private func retryProgramSave() async {
+        guard let session = retrySession else { return }
+        guard await identityIsComplete() else { return }
+        if await runProgramSave(session) {
+            programSaveFailed = false
+            saveAlert = .afterFileSaved(.savedAdded, email: authManager.userEmail)
+        } else {
+            saveAlert = .savedNotAdded
+        }
+    }
+
     // MARK: - Save to S3
     
     private func saveToS3(editedHTA: EditableHTA) async {
+        guard await identityIsComplete() else { return }
         do {
             let jsonData = try createHTAJSON(from: editedHTA)
             
             // Create filename with timestamp
             let dateFormatter = DateFormatter()
+            dateFormatter.locale = Locale(identifier: "en_US_POSIX")
             dateFormatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
             let timestamp = dateFormatter.string(from: Date())
             
@@ -650,9 +722,7 @@ struct HTAGeneratorView: View {
             _ = try await uploadTask.value
             print("✅ HTA saved to S3: \(fileName)")
             
-            await MainActor.run {
-                showSaveSuccess = true
-            }
+            await finishAfterFileSaved(editedHTA)
         } catch let storageError as StorageError {
             print("❌ StorageError: \(storageError)")
             print("❌ Error Description: \(storageError.errorDescription)")
@@ -660,7 +730,7 @@ struct HTAGeneratorView: View {
             print("❌ Underlying Error: \(String(describing: storageError.underlyingError))")
             await MainActor.run {
                 saveErrorMessage = "\(storageError.errorDescription)\n\(storageError.recoverySuggestion ?? "")"
-                showSaveError = true
+                showFileError()
             }
         } catch {
             print("❌ Failed to save to S3: \(error)")
@@ -668,11 +738,70 @@ struct HTAGeneratorView: View {
             print("❌ Error details: \(String(describing: error))")
             await MainActor.run {
                 saveErrorMessage = error.localizedDescription
-                showSaveError = true
+                showFileError()
             }
         }
     }
+
+    /// The file upload failed. In the trainee flow, if the program was already
+    /// saved, say that; otherwise nothing was saved and the old alert is accurate.
+    private func showFileError() {
+        if traineeId != nil && currentProgramId != nil {
+            saveAlert = .partlySaved
+        } else {
+            showSaveError = true
+        }
+    }
+
+    /// The file is saved. Standalone: say exactly that. Trainee flow: "Saved"
+    /// only if the program is saved too (save it now if the earlier save failed).
+    private func finishAfterFileSaved(_ edited: EditableHTA) async {
+        guard traineeId != nil else {
+            await MainActor.run { saveAlert = .afterFileSaved(.savedStandalone, email: authManager.userEmail) }
+            return
+        }
+        if currentProgramId != nil {                       // update_program already succeeded
+            await MainActor.run { saveAlert = .afterFileSaved(.savedAdded, email: authManager.userEmail) }
+            return
+        }
+        let content = ProgramContent(
+            taskDescription: edited.taskDescription,
+            highLevelSteps: edited.highLevelSteps.filter { !$0.isDeleted }.map { $0.text },
+            lowLevelSteps: edited.lowLevelSteps.filter { !$0.isDeleted }.map { $0.text },
+            observations: edited.observations.filter { !$0.isDeleted }.map { $0.text },
+            durationSec: edited.durationSec)
+        guard let session = makeProgramSession(content: content) else { return }
+        let saved = await runProgramSave(session)
+        await MainActor.run { saveAlert = saved ? .afterFileSaved(.savedAdded, email: authManager.userEmail) : .savedNotAdded }
+    }
     
+    private func saveToLambda(hta: HTAResult) async {
+        print("🟢 saveToLambda starting")
+        guard traineeId != nil else {
+            print("🔴 saveToLambda skipped - no traineeId")
+            programSaveFailed = true
+            return
+        }
+        guard await identityIsComplete() else {
+            programSaveFailed = true
+            return
+        }
+        let content = ProgramContent(
+            taskDescription: vm.descriptionText,
+            highLevelSteps: hta.high_level_steps ?? [],
+            lowLevelSteps: hta.low_level_steps ?? [],
+            observations: hta.observations ?? [],
+            durationSec: hta.duration_sec)
+        guard let session = makeProgramSession(content: content) else { return }
+        if await runProgramSave(session) {
+            print("🟢 currentProgramId set")
+        } else {
+            print("🔴 saveToLambda failed after retry")
+            programSaveFailed = true
+            saveAlert = .programNotCreated
+        }
+    }
+
     private func createHTAJSON(from editedHTA: EditableHTA) throws -> Data {
         let htaDict: [String: Any] = [
             "task_description": editedHTA.taskDescription,
@@ -681,6 +810,7 @@ struct HTAGeneratorView: View {
             "low_level_steps": editedHTA.lowLevelSteps.filter { !$0.isDeleted }.map { $0.text },
             "observations": editedHTA.observations.filter { !$0.isDeleted }.map { $0.text },
             "created_at": ISO8601DateFormatter().string(from: Date()),
+            "author_email": CloudHTAAuthor.value(email: authManager.userEmail, userId: authManager.userId),
             "app_version": "1.0"
         ]
         
@@ -772,16 +902,26 @@ struct HTAEditorView: View {
     
     let htaResult: HTAResult
     let taskDescription: String
+    let traineeId: String?
+    let programId: String?
     let onSave: (EditableHTA) -> Void
+    /// Runs before any save. Returns false to stop (the caller shows the reason).
+    let preflight: (() async -> Bool)?
     
     @State private var editableHTA: EditableHTA
     @State private var isSaving = false
     @State private var showDeleteAllConfirm = false
     @State private var sectionToDelete: String?
+    @State private var pendingSync: Task<Bool, Never>? = nil
+    @State private var syncWarning: String? = nil
     
-    init(htaResult: HTAResult, taskDescription: String, onSave: @escaping (EditableHTA) -> Void) {
+    init(htaResult: HTAResult, taskDescription: String, traineeId: String?, programId: String?, onSave: @escaping (EditableHTA) -> Void,
+         preflight: (() async -> Bool)? = nil) {
+        self.preflight = preflight
         self.htaResult = htaResult
         self.taskDescription = taskDescription
+        self.traineeId = traineeId
+        self.programId = programId
         self.onSave = onSave
         
         // Initialize editable HTA
@@ -836,6 +976,13 @@ struct HTAEditorView: View {
                         .padding(.horizontal, 24)
                         
                         // High-Level Steps
+                        Button {
+                            editableHTA.highLevelSteps.append(EditableStep(text: ""))
+                            enqueueSync(["highLevelSteps": editableHTA.highLevelSteps
+                                .filter { !$0.isDeleted }.map { $0.text }])
+                        } label: {
+                            Label("Add Step", systemImage: "plus")
+                        }
                         if !editableHTA.highLevelSteps.isEmpty {
                             EditableSectionView(
                                 title: "High-Level Steps",
@@ -850,6 +997,13 @@ struct HTAEditorView: View {
                         }
                         
                         // Low-Level Steps
+                        Button {
+                            editableHTA.lowLevelSteps.append(EditableStep(text: ""))
+                            enqueueSync(["lowLevelSteps": editableHTA.lowLevelSteps
+                                .filter { !$0.isDeleted }.map { $0.text }])
+                        } label: {
+                            Label("Add Step", systemImage: "plus")
+                        }
                         if !editableHTA.lowLevelSteps.isEmpty {
                             EditableSectionView(
                                 title: "Detailed Steps",
@@ -877,6 +1031,11 @@ struct HTAEditorView: View {
                             )
                         }
                         
+                        if let warning = syncWarning {
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                         // Save Button
                         Button {
                             saveHTA()
@@ -914,6 +1073,13 @@ struct HTAEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cancel") {
+                        enqueueSync([
+                            "taskDescription": taskDescription,
+                            "highLevelSteps": htaResult.high_level_steps ?? [],
+                            "lowLevelSteps": htaResult.low_level_steps ?? [],
+                            "observations": htaResult.observations ?? [],
+                            "durationSec": DurationWire.jsonValue(htaResult.duration_sec)
+                        ])
                         dismiss()
                     }
                     .foregroundColor(.white.opacity(0.7))
@@ -935,12 +1101,35 @@ struct HTAEditorView: View {
     
     private func saveHTA() {
         isSaving = true
-        onSave(editableHTA)
+        syncWarning = nil
         
-        // Delay dismiss to show saving state
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+        Task {
+            if let preflight, !(await preflight()) {
+                isSaving = false          // the caller shows why; the editor stays open
+                return
+            }
+            guard programId != nil else {
+                // No cloud program to sync to yet. The caller saves the file and then
+                // the program (and tells the user if the program could not be saved).
+                onSave(editableHTA)
+                isSaving = false
+                dismiss()
+                return
+            }
+            let success = await enqueueSync([
+                "taskDescription": editableHTA.taskDescription,
+                "highLevelSteps": editableHTA.highLevelSteps.filter { !$0.isDeleted }.map { $0.text },
+                "lowLevelSteps": editableHTA.lowLevelSteps.filter { !$0.isDeleted }.map { $0.text },
+                "observations": editableHTA.observations.filter { !$0.isDeleted }.map { $0.text },
+                "durationSec": DurationWire.jsonValue(editableHTA.durationSec)
+            ]).value
             isSaving = false
-            dismiss()
+            if success {
+                onSave(editableHTA)
+                dismiss()
+            }
+            // on failure, syncWarning is already set, button
+            // re-enables, user can retry
         }
     }
     
@@ -962,6 +1151,44 @@ struct HTAEditorView: View {
             break
         }
         sectionToDelete = nil
+    }
+    
+    private func syncToServer(_ fields: [String: Any]) async -> Bool {
+        print("🔵 syncToServer called - programId: \(programId ?? "NIL"), traineeId: \(traineeId ?? "NIL")")
+        guard let tid = traineeId, let pid = programId,
+              let url = URL(string: AWSConfig.lambdaURL) else {
+            print("🔴 syncToServer failed - traineeId, programId or URL nil")
+            return false
+        }
+        var body: [String: Any] = ["phase": "update_program",
+                                   "trainee_id": tid, "program_id": pid]
+        body.merge(fields) { _, new in new }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 15
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            print("🔴 syncToServer failed - no valid response")
+            return false
+        }
+        print("🔵 syncToServer response: \(json)")
+        return (json["success"] as? Bool) == true
+    }
+    
+    @discardableResult
+    private func enqueueSync(_ fields: [String: Any]) -> Task<Bool, Never> {
+        let previous = pendingSync
+        let task = Task<Bool, Never> {
+            _ = await previous?.value
+            let ok = await syncToServer(fields)
+            syncWarning = ok ? nil : "Last change may not have saved — check your connection."
+            return ok
+        }
+        pendingSync = task
+        return task
     }
 }
 
@@ -1079,10 +1306,21 @@ struct ReorderableStepsList: View {
                     canMoveUp: canMoveUp(step),
                     canMoveDown: canMoveDown(step)
                 )
+                .draggable(step.id.uuidString)
+                .dropDestination(for: String.self) { items, _ in
+                    guard let id = items.first,
+                          let from = steps.firstIndex(where: { $0.id.uuidString == id }),
+                          let to = steps.firstIndex(where: { $0.id == step.id }),
+                          from != to else { return false }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        steps.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+                    }
+                    return true
+                }
             }
         }
     }
-    
+
     private func canMoveUp(_ step: EditableStep) -> Bool {
         let visibleSteps = steps.filter { !$0.isDeleted }
         guard let index = visibleSteps.firstIndex(where: { $0.id == step.id }) else { return false }
@@ -1566,6 +1804,7 @@ struct ComplianceCheckRow: View {
 
 struct HTAErrorBanner: View {
     let message: String
+    var onRetry: (() -> Void)? = nil
     
     var body: some View {
         HStack(spacing: 12) {
@@ -1575,6 +1814,15 @@ struct HTAErrorBanner: View {
                 .font(.subheadline)
                 .foregroundColor(.white.opacity(0.9))
             Spacer()
+            if let onRetry {
+                Button("Retry", action: onRetry)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.white)
+                    .clipShape(Capsule())
+            }
         }
         .padding()
         .background(Color.red.opacity(0.15))
@@ -1651,7 +1899,9 @@ final class HTAViewModel: ObservableObject {
     
     @Published var descriptionText = ""
     @Published var customInstructions = ""
-    @Published var isRunning = false
+    @Published var isRunning = false { didSet { if !isRunning { phase = .idle } } }
+    /// Which call is actually in flight (drives the wait skeleton and its one line).
+    @Published var phase: HTAWaitPhase = .idle
     @Published var htaResult: HTAResult?
     @Published var errorMessage: String?
     @Published var logLines: [String] = []
@@ -1666,6 +1916,7 @@ final class HTAViewModel: ObservableObject {
     
     private func doClarify() async {
         isRunning = true
+        phase = .clarify
         logLines.removeAll()
         errorMessage = nil
         htaResult = nil
@@ -1751,6 +2002,7 @@ final class HTAViewModel: ObservableObject {
         }
         
         isRunning = true
+        phase = .run
         uiConsole("Running HTA generation...", to: &logLines)
         
         do {
@@ -1853,76 +2105,6 @@ final class HTAViewModel: ObservableObject {
 }
 
 // =====================================================================
-// MARK: - HTA Loading Overlay (Lottie Animation)
-// =====================================================================
-
-struct HTALoadingOverlay: View {
-    @State private var loadingText = "Analyzing your task..."
-    @State private var dotCount = 0
-    
-    let loadingMessages = [
-        "Analyzing your task...",
-        "Breaking down the steps...",
-        "Identifying sub-tasks...",
-        "Generating hierarchy...",
-        "Almost there..."
-    ]
-    
-    let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
-    let dotTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-    
-    var body: some View {
-        ZStack {
-            // Blurred background
-            Color.black.opacity(0.85)
-                .ignoresSafeArea()
-            
-            VStack(spacing: 30) {
-                // Lottie Animation
-                LottieView(animation: .named("HTALoadingAnimation"))
-                    .playbackMode(.playing(.toProgress(1, loopMode: .loop)))
-                    .frame(width: 280, height: 280)
-                
-                // Loading text with animated dots
-                VStack(spacing: 12) {
-                    Text(loadingText)
-                        .font(.title3.bold())
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                    
-                    // Animated dots
-                    HStack(spacing: 8) {
-                        ForEach(0..<3) { index in
-                            Circle()
-                                .fill(Color.teal)
-                                .frame(width: 10, height: 10)
-                                .opacity(dotCount > index ? 1.0 : 0.3)
-                                .animation(.easeInOut(duration: 0.3), value: dotCount)
-                        }
-                    }
-                    
-                    Text("This may take up to a minute")
-                        .font(.caption)
-                        .foregroundColor(.white.opacity(0.5))
-                }
-            }
-            .padding(40)
-        }
-        .onReceive(timer) { _ in
-            withAnimation {
-                if let currentIndex = loadingMessages.firstIndex(of: loadingText) {
-                    let nextIndex = (currentIndex + 1) % loadingMessages.count
-                    loadingText = loadingMessages[nextIndex]
-                }
-            }
-        }
-        .onReceive(dotTimer) { _ in
-            dotCount = (dotCount + 1) % 4
-        }
-    }
-}
-
-// =====================================================================
 // MARK: - Preview
 // =====================================================================
 
@@ -1942,6 +2124,8 @@ struct HTALoadingOverlay: View {
             observations: ["Check safety precautions first"]
         ),
         taskDescription: "Making a sandwich",
+        traineeId: nil,
+        programId: nil,
         onSave: { _ in }
     )
 }

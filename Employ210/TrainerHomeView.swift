@@ -13,6 +13,8 @@ struct TrainerHomeView: View {
     
     @EnvironmentObject var authManager: AuthenticationManager
     @StateObject private var store = TraineeStore()
+    @State private var trainersLoading = true
+    @State private var trainersError: String? = nil
     @Environment(\.dismiss) private var dismiss
     
     @State private var showAddTrainerSheet = false
@@ -28,6 +30,14 @@ struct TrainerHomeView: View {
         return store.trainers.filter { $0.fullName.localizedCaseInsensitiveContains(searchText) }
     }
     
+    private func reloadTrainers() async {
+        trainersLoading = true
+        trainersError = nil
+        // false means the call failed; a failed load must never look like an empty list.
+        if await !store.loadFromServer() { trainersError = "Could not load your trainers. Check your connection and try again." }
+        trainersLoading = false
+    }
+
     var body: some View {
         ZStack {
             // Background gradient
@@ -121,7 +131,22 @@ struct TrainerHomeView: View {
                 .padding(.bottom, 20)
                 
                 // Content
-                if store.trainers.isEmpty {
+                LoadStateView(
+                    state: .resolve(isLoading: trainersLoading, hasContent: !store.trainers.isEmpty,
+                                    error: trainersError),
+                    resultAnnouncement: { $0 == .content ? "\(store.trainers.count) trainers loaded" : SkeletonAnnouncer.defaultResult($0) },
+                    retry: { Task { await reloadTrainers() } },
+                    skeleton: {
+                        VStack(alignment: .leading, spacing: 12) {
+                            SkeletonBlock(width: 150, height: 16, cornerRadius: 5).padding(.horizontal, 24)
+                            VStack(spacing: 12) {
+                                ForEach(0..<4, id: \.self) { _ in PersonCardSkeleton(avatar: 54) }
+                            }
+                            .padding(.horizontal, 24)
+                        }
+                    },
+                    empty: {
+                    VStack {
                     Spacer()
                     
                     // Empty State
@@ -170,7 +195,9 @@ struct TrainerHomeView: View {
                     }
                     
                     Spacer()
-                } else {
+                    }
+                    }
+                ) {
                     // Trainer List
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Select a Trainer")
@@ -219,7 +246,7 @@ struct TrainerHomeView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .sheet(isPresented: $showAddTrainerSheet) {
             AddTrainerSheet { firstName, lastName in
-                store.addTrainer(firstName: firstName, lastName: lastName)
+                Task { await store.addTrainer(firstName: firstName, lastName: lastName) }
             }
         }
         .alert("Sign Out", isPresented: $showSignOutConfirm) {
@@ -229,6 +256,21 @@ struct TrainerHomeView: View {
             }
         } message: {
             Text("Are you sure you want to sign out?")
+        }
+        .task {
+            store.userId = authManager.userId
+            if !store.userId.isEmpty {
+                await reloadTrainers()
+            } else {
+                // No account id yet: say so instead of showing an empty list.
+                trainersLoading = false
+                trainersError = "We couldn't confirm your account. Please sign out and sign in again."
+            }
+        }
+        .onChange(of: authManager.userId) { newId in
+            guard !newId.isEmpty else { return }
+            store.userId = newId
+            Task { await reloadTrainers() }
         }
         .alert("Delete Trainer", isPresented: $showDeleteConfirm) {
             Button("Cancel", role: .cancel) {

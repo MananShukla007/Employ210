@@ -51,149 +51,167 @@ struct Trainer: Identifiable, Codable, Equatable {
 
 @MainActor
 final class TraineeStore: ObservableObject {
-    
+
     // Published lists for UI
     @Published private(set) var trainers: [Trainer] = []
-    @Published private(set) var trainees: [Trainee] = []  // Legacy - standalone trainees
-    
-    // UserDefaults keys
-    private let trainersKey = "employ210_trainers"
-    private let traineesKey = "employ210_trainees"
-    
+
+    var userId: String = ""
+
+    /// Replaces the network call in unit tests. Nil in the app (the real call is used).
+    private let lambdaOverride: (([String: Any]) async -> [String: Any]?)?
+
     // MARK: - Init
-    init() {
-        loadFromStorage()
+
+    init(userId: String = "", lambda: (([String: Any]) async -> [String: Any]?)? = nil) {
+        self.userId = userId
+        self.lambdaOverride = lambda
     }
-    
-    // MARK: - Load from UserDefaults
-    private func loadFromStorage() {
-        // Load trainers
-        if let data = UserDefaults.standard.data(forKey: trainersKey) {
-            do {
-                let decoder = JSONDecoder()
-                trainers = try decoder.decode([Trainer].self, from: data)
-                print("✅ Loaded \(trainers.count) trainers from storage")
-            } catch {
-                print("❌ Failed to load trainers: \(error)")
-                trainers = []
-            }
-        }
-        
-        // Load legacy trainees (standalone)
-        if let data = UserDefaults.standard.data(forKey: traineesKey) {
-            do {
-                let decoder = JSONDecoder()
-                trainees = try decoder.decode([Trainee].self, from: data)
-                print("✅ Loaded \(trainees.count) trainees from storage")
-            } catch {
-                print("❌ Failed to load trainees: \(error)")
-                trainees = []
-            }
-        }
+
+    // MARK: - Lambda Helper
+
+    private func callLambda(_ body: [String: Any]) async -> [String: Any]? {
+        if let lambdaOverride { return await lambdaOverride(body) }
+        guard let url = URL(string: AWSConfig.lambdaURL) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 15
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
-    
-    // MARK: - Save to UserDefaults
-    private func saveTrainersToStorage() {
-        do {
-            let encoder = JSONEncoder()
-            let data = try encoder.encode(trainers)
-            UserDefaults.standard.set(data, forKey: trainersKey)
-            print("✅ Saved \(trainers.count) trainers to storage")
-        } catch {
-            print("❌ Failed to save trainers: \(error)")
+
+    // MARK: - Load from Server
+
+    /// Returns true when the server answered with a trainee list (even an empty one),
+    /// false when the call failed or the answer was not a list. A failed load must
+    /// never look like an empty list.
+    @discardableResult
+    func loadFromServer() async -> Bool {
+        let response = await callLambda(["phase": "get_my_trainees", "user_id": userId])
+        guard let items = response?["trainees"] as? [[String: Any]] else { return false }
+
+        trainers = items.compactMap { item in
+            guard let id = item["trainee_id"] as? String,
+                  let firstName = item["firstName"] as? String,
+                  let lastName = item["lastName"] as? String else { return nil }
+            let createdAt = (item["createdAt"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            return Trainer(id: id, firstName: firstName, lastName: lastName, createdAt: createdAt, trainees: [])
         }
+        return true
     }
-    
-    private func saveTraineesToStorage() {
-        do {
-            let encoder = JSONEncoder()
-            let data = try encoder.encode(trainees)
-            UserDefaults.standard.set(data, forKey: traineesKey)
-            print("✅ Saved \(trainees.count) trainees to storage")
-        } catch {
-            print("❌ Failed to save trainees: \(error)")
+
+    @discardableResult
+    func loadTraineesForTrainer(trainerId: String) async -> Bool {
+        let response = await callLambda(["phase": "get_my_trainees", "user_id": trainerId])
+        guard let items = response?["trainees"] as? [[String: Any]] else { return false }
+
+        let fetched: [Trainee] = items.compactMap { item in
+            guard let id = item["trainee_id"] as? String,
+                  let firstName = item["firstName"] as? String,
+                  let lastName = item["lastName"] as? String else { return nil }
+            let createdAt = (item["createdAt"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            return Trainee(id: id, firstName: firstName, lastName: lastName, createdAt: createdAt)
         }
+
+        if let index = trainers.firstIndex(where: { $0.id == trainerId }) {
+            trainers[index].trainees = fetched
+        }
+        return true
     }
-    
+
     // MARK: - Trainer Operations
-    
-    func addTrainer(firstName: String, lastName: String) {
-        let newTrainer = Trainer(
-            id: UUID().uuidString,
-            firstName: firstName,
-            lastName: lastName,
-            createdAt: Date(),
-            trainees: []
-        )
-        trainers.append(newTrainer)
-        saveTrainersToStorage()
+
+    func addTrainer(firstName: String, lastName: String) async {
+        print("🔵 [addTrainer] called — userId: '\(userId)'")
+        guard !userId.isEmpty else {
+            print("🔴 [addTrainer] ABORTED — userId is empty")
+            return
+        }
+
+        // Optimistic insert so the UI updates immediately
+        let tempId = UUID().uuidString
+        trainers.append(Trainer(id: tempId, firstName: firstName, lastName: lastName, createdAt: Date(), trainees: []))
+
+        let body: [String: Any] = [
+            "phase": "create_trainee",
+            "owner_id": userId,
+            "firstName": firstName,
+            "lastName": lastName
+        ]
+        print("🔵 [addTrainer] sending body: \(body)")
+
+        let response = await callLambda(body)
+        print("🔵 [addTrainer] raw response: \(String(describing: response))")
+
+        if let item = response?["trainee"] as? [String: Any],
+           let serverId = item["trainee_id"] as? String,
+           let index = trainers.firstIndex(where: { $0.id == tempId }) {
+            print("✅ [addTrainer] Lambda success — serverId: \(serverId)")
+            let createdAt = (item["createdAt"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            trainers[index] = Trainer(id: serverId, firstName: firstName, lastName: lastName, createdAt: createdAt, trainees: [])
+        } else {
+            print("🔴 [addTrainer] Lambda response did not contain expected trainee/trainee_id — trainer stays with tempId")
+        }
     }
-    
+
     func removeTrainer(_ trainer: Trainer) {
         trainers.removeAll { $0.id == trainer.id }
-        saveTrainersToStorage()
     }
-    
+
     func removeTrainer(id: String) {
         trainers.removeAll { $0.id == id }
-        saveTrainersToStorage()
     }
-    
+
     // MARK: - Trainee Operations (within a Trainer)
-    
-    func addTrainee(to trainerId: String, firstName: String, lastName: String) {
-        guard let index = trainers.firstIndex(where: { $0.id == trainerId }) else { return }
-        
-        let newTrainee = Trainee(
-            id: UUID().uuidString,
-            firstName: firstName,
-            lastName: lastName,
-            createdAt: Date()
-        )
-        
-        trainers[index].trainees.append(newTrainee)
-        saveTrainersToStorage()
+
+    func addTrainee(to trainerId: String, firstName: String, lastName: String) async {
+        print("🔵 [addTrainee] called — userId: '\(userId)' trainerId: '\(trainerId)'")
+        guard let index = trainers.firstIndex(where: { $0.id == trainerId }) else {
+            print("🔴 [addTrainee] ABORTED — trainerId '\(trainerId)' not found in trainers")
+            return
+        }
+
+        // Optimistic insert
+        let tempId = UUID().uuidString
+        trainers[index].trainees.append(Trainee(id: tempId, firstName: firstName, lastName: lastName, createdAt: Date()))
+
+        let body: [String: Any] = [
+            "phase": "create_trainee",
+            "owner_id": trainerId,
+            "firstName": firstName,
+            "lastName": lastName
+        ]
+        print("🔵 [addTrainee] sending body: \(body)")
+
+        let response = await callLambda(body)
+        print("🔵 [addTrainee] raw response: \(String(describing: response))")
+
+        if let item = response?["trainee"] as? [String: Any],
+           let serverId = item["trainee_id"] as? String,
+           let i = trainers.firstIndex(where: { $0.id == trainerId }),
+           let j = trainers[i].trainees.firstIndex(where: { $0.id == tempId }) {
+            print("✅ [addTrainee] Lambda success — serverId: \(serverId)")
+            let createdAt = (item["createdAt"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            trainers[i].trainees[j] = Trainee(id: serverId, firstName: firstName, lastName: lastName, createdAt: createdAt)
+        } else {
+            print("🔴 [addTrainee] Lambda response did not contain expected trainee/trainee_id — trainee stays with tempId")
+            print("🔴 [addTrainee] response keys: \(response?.keys.map { $0 } ?? [])")
+        }
     }
-    
+
     func removeTrainee(from trainerId: String, traineeId: String) {
         guard let index = trainers.firstIndex(where: { $0.id == trainerId }) else { return }
         trainers[index].trainees.removeAll { $0.id == traineeId }
-        saveTrainersToStorage()
     }
-    
+
     func getTrainer(by id: String) -> Trainer? {
         return trainers.first { $0.id == id }
     }
-    
-    // MARK: - Legacy Trainee Operations (standalone)
-    
-    func add(firstName: String, lastName: String) async throws {
-        let newTrainee = Trainee(
-            id: UUID().uuidString,
-            firstName: firstName,
-            lastName: lastName,
-            createdAt: Date()
-        )
-        trainees.append(newTrainee)
-        saveTraineesToStorage()
-    }
-    
-    func remove(_ trainee: Trainee) {
-        trainees.removeAll { $0.id == trainee.id }
-        saveTraineesToStorage()
-    }
-    
-    func remove(id: String) {
-        trainees.removeAll { $0.id == id }
-        saveTraineesToStorage()
-    }
-    
+
     // MARK: - Reset
-    
+
     func reset() {
         trainers.removeAll()
-        trainees.removeAll()
-        saveTrainersToStorage()
-        saveTraineesToStorage()
     }
 }
