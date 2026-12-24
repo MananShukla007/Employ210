@@ -173,8 +173,8 @@ struct SuperAdminDashboardView: View {
     @State private var selectedTab = 0
     @State private var users: [AdminUser] = []
     @State private var htaItems: [AdminHTA] = []
-    @State private var isLoadingUsers = false
-    @State private var isLoadingHTAs = false
+    @State private var isLoadingUsers = true
+    @State private var isLoadingHTAs = true
 
     init() {
         // ponytail: UIAppearance in init is the reliable cross-version way to style tab bar globally
@@ -188,19 +188,20 @@ struct SuperAdminDashboardView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             NavigationStack {
-                OverviewTabView(users: users, htaCount: htaItems.count, htaItems: htaItems, onBack: { dismiss() })
+                OverviewTabView(users: users, htaCount: htaItems.count, htaItems: htaItems,
+                                isLoading: isLoadingUsers || isLoadingHTAs, onBack: { dismiss() })
             }
             .tabItem { Label("Overview", systemImage: "square.grid.2x2.fill") }
             .tag(0)
 
             NavigationStack {
-                UsersTabView(users: $users, adminService: adminService)
+                UsersTabView(users: $users, adminService: adminService, isInitialLoading: isLoadingUsers)
             }
             .tabItem { Label("Users", systemImage: "person.2.fill") }
             .tag(1)
 
             NavigationStack {
-                HTAsTabView(htaItems: htaItems, adminService: adminService)
+                HTAsTabView(htaItems: $htaItems, adminService: adminService, isInitialLoading: isLoadingHTAs)
             }
             .tabItem { Label("HTAs", systemImage: "doc.text.fill") }
             .tag(2)
@@ -237,6 +238,7 @@ struct OverviewTabView: View {
     let users: [AdminUser]
     let htaCount: Int
     let htaItems: [AdminHTA]
+    var isLoading: Bool = false
     let onBack: () -> Void
 
     @EnvironmentObject var authManager: AuthenticationManager
@@ -287,6 +289,14 @@ struct OverviewTabView: View {
                 }
                 .padding(.top, 4)
 
+                LoadStateView(
+                    state: isLoading ? .loading : .content,
+                    loadingLabel: "Loading overview",
+                    resultAnnouncement: { _ in "Overview loaded" },
+                    skeleton: { AdminOverviewSkeleton() },
+                    empty: { EmptyView() }
+                ) {
+                VStack(alignment: .leading, spacing: 24) {
                 // 2×2 stat grid
                 LazyVGrid(
                     columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
@@ -362,6 +372,8 @@ struct OverviewTabView: View {
                     }
                     .colorScheme(.dark)
                     .frame(height: 180)
+                }
+                }
                 }
             }
             .padding(.horizontal, 20)
@@ -464,11 +476,21 @@ struct LegendDot: View {
 struct UsersTabView: View {
     @Binding var users: [AdminUser]
     var adminService: AdminService
+    var isInitialLoading: Bool = false
     @State private var selectedUser: AdminUser? = nil
     @State private var isLoading = false
 
     var body: some View {
         ZStack {
+            LoadStateView(
+                state: .resolve(isLoading: isInitialLoading, hasContent: !users.isEmpty, error: nil),
+                resultAnnouncement: { $0 == .content ? "\(users.count) users loaded" : SkeletonAnnouncer.defaultResult($0) },
+                skeleton: {
+                    VStack(spacing: 10) { ForEach(0..<7, id: \.self) { _ in AdminUserRowSkeleton() } }
+                        .padding(.horizontal, 16)
+                },
+                empty: { Text("No users found").foregroundStyle(DS.secondary) }
+            ) {
             List {
                 ForEach(users) { user in
                     UserRow(user: user)
@@ -484,6 +506,7 @@ struct UsersTabView: View {
                 isLoading = true
                 users = await adminService.fetchUsers()
                 isLoading = false
+            }
             }
 
             if isLoading {
@@ -741,22 +764,37 @@ struct SheetActionRow: View {
 // MARK: - Tab 3: HTAs
 
 struct HTAsTabView: View {
-    let htaItems: [AdminHTA]
+    @Binding var htaItems: [AdminHTA]
     var adminService: AdminService
+    var isInitialLoading: Bool = false
     @State private var isLoading = false
-    @State private var items: [AdminHTA]
+    // Reads and writes the parent's live list (was a one-time @State copy, so the
+    // first load never showed until a pull-to-refresh).
+    var items: [AdminHTA] {   // internal (not private) so a unit test can read it
+        get { htaItems }
+        nonmutating set { htaItems = newValue }
+    }
     @State private var selectedHTA: AdminHTA? = nil
     @State private var htaJSON: String = ""
     @State private var isLoadingJSON = false
 
-    init(htaItems: [AdminHTA], adminService: AdminService) {
-        self.htaItems = htaItems
+    init(htaItems: Binding<[AdminHTA]>, adminService: AdminService, isInitialLoading: Bool = false) {
+        self._htaItems = htaItems
         self.adminService = adminService
-        self._items = State(initialValue: htaItems)
+        self.isInitialLoading = isInitialLoading
     }
 
     var body: some View {
         ZStack {
+            LoadStateView(
+                state: .resolve(isLoading: isInitialLoading, hasContent: !items.isEmpty, error: nil),
+                resultAnnouncement: { $0 == .content ? "\(items.count) HTAs loaded" : SkeletonAnnouncer.defaultResult($0) },
+                skeleton: {
+                    VStack(spacing: 12) { ForEach(0..<6, id: \.self) { _ in AdminHTARowSkeleton() } }
+                        .padding(.horizontal, 16)
+                },
+                empty: { Text("No HTAs found").foregroundStyle(DS.secondary) }
+            ) {
             List {
                 ForEach(items) { hta in
                     HTARow(hta: hta)
@@ -764,9 +802,9 @@ struct HTAsTabView: View {
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                         .onTapGesture {
+                            isLoadingJSON = true
                             selectedHTA = hta
                             Task {
-                                isLoadingJSON = true
                                 htaJSON = await adminService.fetchHTAJSON(s3Key: hta.s3Key)
                                 isLoadingJSON = false
                             }
@@ -779,6 +817,7 @@ struct HTAsTabView: View {
                 isLoading = true
                 items = await adminService.fetchAllHTAs()
                 isLoading = false
+            }
             }
 
             if isLoading {
@@ -861,11 +900,12 @@ struct HTADetailView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                if isLoading {
-                    ProgressView()
-                        .tint(.white)
-                        .padding(.top, 40)
-                } else {
+                LoadStateView(
+                    state: isLoading ? .loading : .content,
+                    resultAnnouncement: { _ in "HTA loaded" },
+                    skeleton: { TextLinesSkeleton() },
+                    empty: { EmptyView() }
+                ) {
                     Text(json)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(DS.primary)

@@ -16,6 +16,12 @@ final class AuthenticationManager: ObservableObject {
     @Published var userRole: UserRole? = nil
     @Published var isDataCollectionMode: Bool = false
     @Published var userId: String = ""
+    /// True when the last attribute fetch threw (so empty values mean "unknown").
+    /// False when it succeeded, even if email or role came back absent.
+    @Published private(set) var attributesFetchFailed: Bool = false
+
+    /// Test seam: the call that reads the user's attributes.
+    var fetchAttributes: () async throws -> [AuthUserAttribute] = { try await Amplify.Auth.fetchUserAttributes() }
 
     enum UserRole: String, CaseIterable {
         case trainee        = "trainee"
@@ -193,9 +199,14 @@ final class AuthenticationManager: ObservableObject {
 
     // MARK: - Load Attributes
 
+    /// Re-reads user id, email and role. Used by the save flow to recover when
+    /// the first read left them empty.
+    func refreshUserAttributes() async { await loadUserAttributes() }
+
     private func loadUserAttributes() async {
         do {
-            let attributes = try await Amplify.Auth.fetchUserAttributes()
+            let attributes = try await fetchAttributes()
+            attributesFetchFailed = false
 
             for attr in attributes {
                 switch attr.key {
@@ -210,6 +221,8 @@ final class AuthenticationManager: ObservableObject {
                 }
             }
 
+            if userEmail.isEmpty { print("ℹ️ attributes fetched OK, but email is empty") }
+
             // Safety: if .sub wasn't in attributes, get from cache
             if userId.isEmpty {
                 if let user = try? await Amplify.Auth.getCurrentUser() {
@@ -219,7 +232,8 @@ final class AuthenticationManager: ObservableObject {
             }
 
         } catch {
-            print("⚠️ fetchUserAttributes failed: \(error)")
+            attributesFetchFailed = true
+            print("⚠️ fetchUserAttributes threw (values unknown, not empty)")
             // Fallback: get userId from local Amplify cache
             do {
                 let user = try await Amplify.Auth.getCurrentUser()

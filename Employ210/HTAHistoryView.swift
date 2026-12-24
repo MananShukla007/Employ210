@@ -28,7 +28,7 @@ struct HTAHistoryView: View {
 
     @State private var scope = 0
     @State private var items: [HTAListItem] = []
-    @State private var isLoading = false
+    @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var publishedIDs: Set<String> = []
     @State private var publishingID: String? = nil
@@ -50,34 +50,22 @@ struct HTAHistoryView: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 14)
 
-                    if isLoading && items.isEmpty {
-                        Spacer()
-                        ProgressView().tint(.white).scaleEffect(1.2)
-                        Spacer()
-                    } else if let err = errorMessage, items.isEmpty {
-                        Spacer()
-                        VStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 40))
-                                .foregroundStyle(.orange.opacity(0.7))
-                            Text(err)
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.6))
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 40)
+                    LoadStateView(
+                        state: .resolve(isLoading: isLoading, hasContent: !items.isEmpty,
+                                        error: errorMessage == nil ? nil : "Could not load your HTAs. Check your connection and try again."),
+                        resultAnnouncement: { $0 == .content ? "\(items.count) HTAs loaded" : SkeletonAnnouncer.defaultResult($0) },
+                        retry: { Task { await fetch() } },
+                        skeleton: { RowListSkeleton(count: 7) { HTARowSkeleton(trailingButton: scope == 0) } },
+                        empty: {
+                            VStack(spacing: 12) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .font(.system(size: 44))
+                                    .foregroundStyle(.white.opacity(0.25))
+                                Text("No HTAs found")
+                                    .foregroundStyle(.white.opacity(0.5))
+                            }
                         }
-                        Spacer()
-                    } else if items.isEmpty {
-                        Spacer()
-                        VStack(spacing: 12) {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.system(size: 44))
-                                .foregroundStyle(.white.opacity(0.25))
-                            Text("No HTAs found")
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                        Spacer()
-                    } else {
+                    ) {
                         List {
                             ForEach(items) { item in
                                 HStack(spacing: 12) {
@@ -139,16 +127,24 @@ struct HTAHistoryView: View {
         }
         .task { await fetch() }
         .onChange(of: scope) { _ in Task { await fetch() } }
-        .onReceive(autoRefresh) { _ in Task { await fetch() } }
+        .onReceive(autoRefresh) { _ in Task { await fetch(background: true) } }
     }
 
-    private func fetch() async {
-        isLoading = true
-        errorMessage = nil
+    /// `background`: the 30 s auto refresh. It must not bring the skeleton or an
+    /// empty flash back, so it leaves the loading and error state alone until it has an answer.
+    private func fetch(background: Bool = false) async {
+        if !background {
+            isLoading = true
+            errorMessage = nil
+        }
         let folder = scope == 0 ? (selectedFolder.isEmpty ? "all" : selectedFolder) : "published"
-        do { items = try await fetchHTAs(folder: folder) }
-        catch { errorMessage = error.localizedDescription }
-        isLoading = false
+        do {
+            items = try await fetchHTAs(folder: folder)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        if !background { isLoading = false }
     }
 
     private func togglePublish(sessionId: String, currentlyPublished: Bool, itemID: String) async {

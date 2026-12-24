@@ -94,10 +94,12 @@ struct DataCollectorHomeView: View {
     @State private var scope = 0
     @State private var myHTAs: [MyHTA] = []
     @State private var sharedPool: [CollectorPool] = []
-    @State private var isLoadingMyHTAs = false
-    @State private var isLoadingPool = false
+    @State private var isLoadingMyHTAs = true
+    @State private var isLoadingPool = true
     @State private var collectors: [DataCollector] = []
-    @State private var isLoadingCollectors = false
+    @State private var isLoadingCollectors = true
+    @State private var poolError: String? = nil
+    @State private var collectorsError: String? = nil
     @State private var errorMessage: String? = nil
     @State private var publishingID: String? = nil
     @State private var downloadAlertHTA: SharedHTA? = nil
@@ -155,15 +157,14 @@ struct DataCollectorHomeView: View {
 
     @ViewBuilder
     private var myHTAsTab: some View {
-        if isLoadingMyHTAs && myHTAs.isEmpty {
-            Spacer()
-            ProgressView().tint(.white).scaleEffect(1.2)
-            Spacer()
-        } else if let err = errorMessage, myHTAs.isEmpty {
-            errorView(err)
-        } else if myHTAs.isEmpty {
-            emptyView(icon: "doc.text.magnifyingglass", message: "No HTAs yet")
-        } else {
+        LoadStateView(
+            state: .resolve(isLoading: isLoadingMyHTAs, hasContent: !myHTAs.isEmpty,
+                            error: errorMessage == nil ? nil : "Could not load your HTAs. Check your connection and try again."),
+            resultAnnouncement: { $0 == .content ? "\(myHTAs.count) HTAs loaded" : SkeletonAnnouncer.defaultResult($0) },
+            retry: { Task { await loadData() } },
+            skeleton: { RowListSkeleton(count: 7) { HTARowSkeleton(trailingButton: true) } },
+            empty: { emptyView(icon: "doc.text.magnifyingglass", message: "No HTAs yet") }
+        ) {
             List {
                 ForEach($myHTAs) { $hta in
                     let isBusy = publishingID == hta.id
@@ -214,13 +215,18 @@ struct DataCollectorHomeView: View {
 
     @ViewBuilder
     private var sharedPoolTab: some View {
-        if isLoadingPool && sharedPool.isEmpty {
-            Spacer()
-            ProgressView().tint(.white).scaleEffect(1.2)
-            Spacer()
-        } else if sharedPool.isEmpty {
-            emptyView(icon: "person.2.wave.2", message: "No published HTAs yet")
-        } else {
+        LoadStateView(
+            state: .resolve(isLoading: isLoadingPool, hasContent: !sharedPool.isEmpty,
+                            error: poolError),
+            retry: { Task { await loadData() } },
+            skeleton: {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkeletonBlock(width: 140, height: 14, cornerRadius: 5).padding(.horizontal, 16).padding(.top, 8)
+                    RowListSkeleton(count: 4) { HTARowSkeleton() }
+                }
+            },
+            empty: { emptyView(icon: "person.2.wave.2", message: "No published HTAs yet") }
+        ) {
             List {
                 ForEach(sharedPool) { pool in
                     Section {
@@ -280,13 +286,13 @@ struct DataCollectorHomeView: View {
 
     @ViewBuilder
     private var trainerScopeTab: some View {
-        if isLoadingCollectors && collectors.isEmpty {
-            Spacer()
-            ProgressView().tint(.white).scaleEffect(1.2)
-            Spacer()
-        } else if collectors.isEmpty {
-            emptyView(icon: "person.2", message: "No data collectors found")
-        } else {
+        LoadStateView(
+            state: .resolve(isLoading: isLoadingCollectors, hasContent: !collectors.isEmpty,
+                            error: collectorsError),
+            retry: { Task { await loadData() } },
+            skeleton: { RowListSkeleton(count: 6) { CircleRowSkeleton(circle: 36) } },
+            empty: { emptyView(icon: "person.2", message: "No data collectors found") }
+        ) {
             NavigationStack {
                 List(collectors) { collector in
                     NavigationLink(destination:
@@ -319,23 +325,6 @@ struct DataCollectorHomeView: View {
 
     // MARK: - Shared sub-views
 
-    private func errorView(_ message: String) -> some View {
-        VStack {
-            Spacer()
-            VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 40))
-                    .foregroundStyle(.orange.opacity(0.7))
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.6))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 40)
-            }
-            Spacer()
-        }
-    }
-
     private func emptyView(icon: String, message: String) -> some View {
         VStack {
             Spacer()
@@ -354,6 +343,8 @@ struct DataCollectorHomeView: View {
 
     private func loadData() async {
         errorMessage = nil
+        poolError = nil
+        collectorsError = nil
         isLoadingMyHTAs = true
         isLoadingPool = true
         isLoadingCollectors = true
@@ -365,10 +356,15 @@ struct DataCollectorHomeView: View {
         do { myHTAs = try await myFetch } catch { errorMessage = error.localizedDescription }
         isLoadingMyHTAs = false
 
-        do { sharedPool = try await poolFetch } catch { if errorMessage == nil { errorMessage = error.localizedDescription } }
+        do { sharedPool = try await poolFetch } catch {
+            poolError = "Could not load the shared pool. Check your connection and try again."
+        }
         isLoadingPool = false
 
-        collectors = (try? await collectorFetch) ?? []
+        do { collectors = try await collectorFetch } catch {
+            collectors = []
+            collectorsError = "Could not load data collectors. Check your connection and try again."
+        }
         isLoadingCollectors = false
     }
 

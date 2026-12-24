@@ -57,15 +57,20 @@ final class TraineeStore: ObservableObject {
 
     var userId: String = ""
 
+    /// Replaces the network call in unit tests. Nil in the app (the real call is used).
+    private let lambdaOverride: (([String: Any]) async -> [String: Any]?)?
+
     // MARK: - Init
 
-    init(userId: String = "") {
+    init(userId: String = "", lambda: (([String: Any]) async -> [String: Any]?)? = nil) {
         self.userId = userId
+        self.lambdaOverride = lambda
     }
 
     // MARK: - Lambda Helper
 
     private func callLambda(_ body: [String: Any]) async -> [String: Any]? {
+        if let lambdaOverride { return await lambdaOverride(body) }
         guard let url = URL(string: AWSConfig.lambdaURL) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -78,9 +83,13 @@ final class TraineeStore: ObservableObject {
 
     // MARK: - Load from Server
 
-    func loadFromServer() async {
+    /// Returns true when the server answered with a trainee list (even an empty one),
+    /// false when the call failed or the answer was not a list. A failed load must
+    /// never look like an empty list.
+    @discardableResult
+    func loadFromServer() async -> Bool {
         let response = await callLambda(["phase": "get_my_trainees", "user_id": userId])
-        guard let items = response?["trainees"] as? [[String: Any]] else { return }
+        guard let items = response?["trainees"] as? [[String: Any]] else { return false }
 
         trainers = items.compactMap { item in
             guard let id = item["trainee_id"] as? String,
@@ -89,11 +98,13 @@ final class TraineeStore: ObservableObject {
             let createdAt = (item["createdAt"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             return Trainer(id: id, firstName: firstName, lastName: lastName, createdAt: createdAt, trainees: [])
         }
+        return true
     }
 
-    func loadTraineesForTrainer(trainerId: String) async {
+    @discardableResult
+    func loadTraineesForTrainer(trainerId: String) async -> Bool {
         let response = await callLambda(["phase": "get_my_trainees", "user_id": trainerId])
-        guard let items = response?["trainees"] as? [[String: Any]] else { return }
+        guard let items = response?["trainees"] as? [[String: Any]] else { return false }
 
         let fetched: [Trainee] = items.compactMap { item in
             guard let id = item["trainee_id"] as? String,
@@ -106,6 +117,7 @@ final class TraineeStore: ObservableObject {
         if let index = trainers.firstIndex(where: { $0.id == trainerId }) {
             trainers[index].trainees = fetched
         }
+        return true
     }
 
     // MARK: - Trainer Operations

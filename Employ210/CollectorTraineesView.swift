@@ -25,13 +25,15 @@ struct CollectorTraineesView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var trainees: [CollectorTrainee] = []
-    @State private var isLoading = false
+    @State private var isLoading = true
+    @State private var loadFailed = false
 
     @State private var showAddSheet = false
 
     @State private var sharingTrainee: CollectorTrainee? = nil
     @State private var otherCollectors: [DataCollector] = []
-    @State private var isLoadingOtherCollectors = false
+    @State private var isLoadingOtherCollectors = true
+    @State private var otherCollectorsFailed = false
 
     private let lambdaURL = AWSConfig.lambdaURL
 
@@ -41,23 +43,29 @@ struct CollectorTraineesView: View {
         ZStack {
             ctBg.ignoresSafeArea()
 
-            if isLoading && trainees.isEmpty {
-                ProgressView().tint(.white).scaleEffect(1.2)
-            } else if trainees.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "person.3")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.white.opacity(0.25))
-                    Text("No trainees yet")
-                        .foregroundStyle(.white.opacity(0.5))
+            LoadStateView(
+                state: .resolve(isLoading: isLoading, hasContent: !trainees.isEmpty,
+                                error: loadFailed ? "Could not load trainees. Check your connection and try again." : nil),
+                resultAnnouncement: { $0 == .content ? "\(trainees.count) trainees loaded" : SkeletonAnnouncer.defaultResult($0) },
+                retry: { Task { await loadTrainees() } },
+                skeleton: { RowListSkeleton(count: 7) { CircleRowSkeleton(circle: 40) } },
+                empty: {
+                    VStack(spacing: 12) {
+                        Image(systemName: "person.3")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.white.opacity(0.25))
+                        Text("No trainees yet")
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
                 }
-            } else {
+            ) {
                 List {
                     ForEach(trainees) { trainee in
                         NavigationLink(destination:
                             HTAGeneratorView(
                                 traineeId: trainee.id,
-                                programStore: TraineeProgramStore()
+                                programStore: TraineeProgramStore(),
+                                traineeName: trainee.fullName
                             )
                             .environmentObject(authManager)
                         ) {
@@ -123,6 +131,8 @@ struct CollectorTraineesView: View {
                 trainee: trainee,
                 collectors: otherCollectors,
                 isLoading: isLoadingOtherCollectors,
+                failed: otherCollectorsFailed,
+                onRetry: { Task { await loadOtherCollectors() } },
                 onShare: { targetId in
                     Task { await shareTrainee(traineeId: trainee.id, withUserId: targetId) }
                 }
@@ -135,6 +145,7 @@ struct CollectorTraineesView: View {
 
     private func loadTrainees() async {
         isLoading = true
+        loadFailed = false
         guard let url = URL(string: lambdaURL) else { isLoading = false; return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -153,12 +164,15 @@ struct CollectorTraineesView: View {
                       let ln  = item["lastName"] as? String else { return nil }
                 return CollectorTrainee(id: tid, firstName: fn, lastName: ln)
             }
+        } else {
+            loadFailed = true
         }
         isLoading = false
     }
 
     private func loadOtherCollectors() async {
         isLoadingOtherCollectors = true
+        otherCollectorsFailed = false
         guard let url = URL(string: lambdaURL) else { isLoadingOtherCollectors = false; return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -174,6 +188,8 @@ struct CollectorTraineesView: View {
                       uid != collector.id else { return nil }
                 return DataCollector(id: uid, email: email, role: "data_collector")
             }
+        } else {
+            otherCollectorsFailed = true
         }
         isLoadingOtherCollectors = false
     }
@@ -292,6 +308,8 @@ private struct ShareTraineeSheet: View {
     let trainee: CollectorTrainee
     let collectors: [DataCollector]
     let isLoading: Bool
+    let failed: Bool
+    let onRetry: () -> Void
     let onShare: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -300,14 +318,18 @@ private struct ShareTraineeSheet: View {
         NavigationStack {
             ZStack {
                 ctBg.ignoresSafeArea()
-                if isLoading {
-                    ProgressView().tint(.white)
-                } else if collectors.isEmpty {
-                    Text("No other data collectors available")
-                        .foregroundStyle(.white.opacity(0.5))
-                        .multilineTextAlignment(.center)
-                        .padding(40)
-                } else {
+                LoadStateView(
+                    state: .resolve(isLoading: isLoading, hasContent: !collectors.isEmpty,
+                                    error: failed ? "Could not load data collectors. Check your connection and try again." : nil),
+                    retry: onRetry,
+                    skeleton: { RowListSkeleton(count: 4) { CircleRowSkeleton(circle: 36) } },
+                    empty: {
+                        Text("No other data collectors available")
+                            .foregroundStyle(.white.opacity(0.5))
+                            .multilineTextAlignment(.center)
+                            .padding(40)
+                    }
+                ) {
                     List(collectors) { c in
                         Button {
                             onShare(c.id)

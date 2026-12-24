@@ -36,12 +36,14 @@ struct TraineeDetailView: View {
 
     @State private var navigateToHTA = false
     @State private var showRecordView = false
+    @State private var showProgress = false
     @State private var showSignOutConfirm = false
     @State private var selectedProgram: SavedHTAProgram?
     @State private var publishedProgramIDs: Set<String> = []
     @State private var showSharedHTAs = false
     @State private var traineePrograms: [AdminHTAProgram] = []
-    @State private var isLoadingPrograms = false
+    @State private var isLoadingPrograms = true
+    @State private var programsLoadFailed = false
     
     var body: some View {
         ZStack {
@@ -102,7 +104,7 @@ struct TraineeDetailView: View {
                     // Action Buttons
                     VStack(spacing: 12) {
                         // New Program Button - Main CTA
-                        NavigationLink(destination: HTAGeneratorView(trainerId: trainerId, traineeId: trainee.id, programStore: TraineeProgramStore()), isActive: $navigateToHTA) {
+                        NavigationLink(destination: HTAGeneratorView(trainerId: trainerId, traineeId: trainee.id, programStore: TraineeProgramStore(), traineeName: trainee.fullName), isActive: $navigateToHTA) {
                             EmptyView()
                         }
                         
@@ -253,7 +255,17 @@ struct TraineeDetailView: View {
                             }
                         }
                         
-                        if traineePrograms.isEmpty {
+                        LoadStateView(
+                            state: .resolve(isLoading: isLoadingPrograms, hasContent: !traineePrograms.isEmpty,
+                                            error: programsLoadFailed ? "Could not load programs. Check your connection and try again." : nil),
+                            resultAnnouncement: { $0 == .content ? "\(traineePrograms.count) programs loaded" : SkeletonAnnouncer.defaultResult($0) },
+                            retry: { Task { await loadPrograms() } },
+                            skeleton: {
+                                VStack(spacing: 16) {
+                                    ForEach(0..<3, id: \.self) { _ in ProgramCardSkeleton() }
+                                }
+                            },
+                            empty: {
                             // Empty State
                             VStack(spacing: 16) {
                                 ZStack {
@@ -278,7 +290,9 @@ struct TraineeDetailView: View {
                             .padding(.vertical, 40)
                             .background(Color.white.opacity(0.04))
                             .clipShape(RoundedRectangle(cornerRadius: 16))
-                        } else {
+                            }
+                        ) {
+                            VStack(spacing: 16) {
                             ForEach(traineePrograms) { p in
                                 let mapped = SavedHTAProgram(
                                     id: p.id,
@@ -306,6 +320,7 @@ struct TraineeDetailView: View {
                                     selectedProgram = mapped
                                 }
                             }
+                            }
                         }
                     }
                     .padding(.horizontal, 24)
@@ -331,7 +346,11 @@ struct TraineeDetailView: View {
                     } label: {
                         Label("Record & Analyze", systemImage: "video.fill")
                     }
-                    
+
+                    Button { showProgress = true } label: {
+                        Label("Progress", systemImage: "chart.bar.xaxis")
+                    }
+
                     Divider()
                     
                     Button(role: .destructive) {
@@ -353,6 +372,9 @@ struct TraineeDetailView: View {
         .fullScreenCover(isPresented: $showRecordView) {
             RecordAndAnalyzeView(trainee: trainee, trainerId: trainerId)
         }
+        .fullScreenCover(isPresented: $showProgress) {
+            TraineeProgressScreen(traineeId: trainee.id, traineeName: trainee.fullName)
+        }
         .sheet(item: $selectedProgram) { program in
             ProgramDetailSheet(program: program)
         }
@@ -373,6 +395,7 @@ struct TraineeDetailView: View {
 
     private func loadPrograms() async {
         isLoadingPrograms = true
+        programsLoadFailed = false
         guard let url = URL(string: AWSConfig.lambdaURL) else { isLoadingPrograms = false; return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -401,6 +424,9 @@ struct TraineeDetailView: View {
                     createdAt: item["createdAt"] as? Double ?? 0
                 )
             }
+            SessionEvalBackfill.run(programs: traineePrograms)
+        } else {
+            programsLoadFailed = true
         }
         isLoadingPrograms = false
     }
@@ -1475,6 +1501,7 @@ struct TaskEvaluationView: View {
         
         // Save to UserDefaults
         EvaluationStore.shared.saveEvaluation(evaluation)
+        SessionEvalQueue.shared.enqueueLive(evaluation, program: program)
         print("✅ Evaluation saved: Pass=\(passCount), Prompt=\(needsPromptingCount), Incomplete=\(notCompletedCount), Time=\(elapsedTime)s")
     }
 }
